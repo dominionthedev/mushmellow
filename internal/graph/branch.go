@@ -81,11 +81,73 @@ func expandMatrix(spec *puff.BranchSpec) []branchCombo {
 	return combos
 }
 
-// sanitizeBranchName makes a matrix value safe as a branch label and,
-// by extension, a vault key segment (puff@branch). Values containing
-// path separators (a real risk — matrix values are often paths, as
-// in the CARGO_TARGET_DIR case) are flattened rather than left to
-// silently produce a name with embedded "/".
+// ExpandOnDemand creates a single ephemeral branch variant of an
+// existing node, for the CLI-driven case ("run this puff once with
+// these overrides") rather than a yaml-declared matrix. It reuses
+// ExpandPuff, the same mechanism static branching uses, so the two
+// never diverge into separate code paths.
+//
+// Scope note: this branches exactly the named target, invoked
+// directly - it does not cascade to whatever might depend on it.
+// Static branching cascades because a downstream puff might be
+// invoked while an upstream branched matrix puff needs to fan out
+// underneath it; on-demand branching's actual use case (run.go's
+// --branch flag) is "run this one puff differently right now," where
+// the target IS the branched puff. Since graph.Closure only walks
+// upstream from whatever name is invoked, a cascade to downstream
+// consumers would never even be reached unless someone invoked a
+// puff further downstream instead - a real but rarer case, not
+// handled here. If that need shows up, this is where to extend it,
+// using the same downstreamOf/cascade logic expandBranches already
+// has - not a new mechanism.
+func (g *Graph) ExpandOnDemand(targetName string, overrides map[string]string) (string, error) {
+	node, ok := g.Nodes[targetName]
+	if !ok {
+		return "", fmt.Errorf("unknown puff %q", targetName)
+	}
+	if len(overrides) == 0 {
+		return "", fmt.Errorf("no overrides given")
+	}
+
+	branchName := onDemandBranchName(overrides)
+	newPuffName := fmt.Sprintf("%s@%s", targetName, branchName)
+	if _, exists := g.Nodes[newPuffName]; exists {
+		// Extremely unlikely (would require the exact same override
+		// set already existing as a static branch name), but fail
+		// loudly rather than silently aliasing two different puffs.
+		return "", fmt.Errorf("branch name %q collides with an existing puff", newPuffName)
+	}
+
+	variant := ExpandPuff(node.Puff, branchName, overrides, true)
+	g.Nodes[newPuffName] = &Node{
+		Puff:  variant,
+		Edges: append([]puff.DependsOn(nil), node.Edges...), // same upstream deps, unchanged
+	}
+	return newPuffName, nil
+}
+
+// onDemandBranchName builds a deterministic, readable name from an
+// arbitrary override map (CLI flags have no inherent order, so the
+// keys are sorted first).
+func onDemandBranchName(overrides map[string]string) string {
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"-"+overrides[k])
+	}
+	return sanitizeBranchName(strings.Join(parts, "_"))
+}
+
+// sanitizeBranchName makes an override value safe as a branch label
+// and, by extension, part of a puff name (base@branch). Values
+// containing path separators (a real risk - override values are
+// often paths, as in the CARGO_TARGET_DIR case) are flattened rather
+// than left to silently produce a name with embedded "/". Used by
+// both static (matrix) and on-demand branch naming.
 func sanitizeBranchName(s string) string {
 	s = strings.ToLower(s)
 	s = strings.NewReplacer(

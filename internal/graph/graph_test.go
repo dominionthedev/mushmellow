@@ -151,3 +151,109 @@ func nodeNames(g *Graph) []string {
 	}
 	return names
 }
+
+func TestExpandOnDemand_CreatesVariantWithSameEdges(t *testing.T) {
+	root := mustRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepShell, Command: "echo a"}}},
+		"cargo_build": {
+			Steps:     []puff.Step{{Kind: puff.StepShell, Command: "cargo build"}},
+			DependsOn: []puff.DependsOn{{Puff: "a"}},
+		},
+	})
+	for name, p := range root.Puffs {
+		p.Name = name
+		root.Puffs[name] = p
+	}
+	g, err := Build(root)
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	newName, err := g.ExpandOnDemand("cargo_build", map[string]string{"CARGO_TARGET_DIR": "custom-dir"})
+	if err != nil {
+		t.Fatalf("ExpandOnDemand failed: %v", err)
+	}
+
+	// original node must be untouched - on-demand branching must not
+	// mutate the template, only add a sibling.
+	if _, ok := g.Nodes["cargo_build"]; !ok {
+		t.Fatal("original cargo_build node should still exist")
+	}
+
+	variant, ok := g.Nodes[newName]
+	if !ok {
+		t.Fatalf("expected variant node %q to exist", newName)
+	}
+	if variant.Puff.BranchOverrides["CARGO_TARGET_DIR"] != "custom-dir" {
+		t.Fatalf("want override applied, got %+v", variant.Puff.BranchOverrides)
+	}
+	if !variant.Puff.BranchEphemeral {
+		t.Fatal("on-demand branch must be marked ephemeral")
+	}
+	// same upstream deps as the original - on-demand branching only
+	// changes the target's own overrides, not what it depends on.
+	if len(variant.Edges) != 1 || variant.Edges[0].Puff != "a" {
+		t.Fatalf("variant should depend on a like the original, got %+v", variant.Edges)
+	}
+}
+
+func TestExpandOnDemand_UnknownPuff(t *testing.T) {
+	root := mustRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepShell, Command: "echo a"}}},
+	})
+	for name, p := range root.Puffs {
+		p.Name = name
+		root.Puffs[name] = p
+	}
+	g, err := Build(root)
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if _, err := g.ExpandOnDemand("ghost", map[string]string{"X": "1"}); err == nil {
+		t.Fatal("expected error for unknown puff")
+	}
+}
+
+func TestExpandOnDemand_NoOverrides(t *testing.T) {
+	root := mustRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepShell, Command: "echo a"}}},
+	})
+	for name, p := range root.Puffs {
+		p.Name = name
+		root.Puffs[name] = p
+	}
+	g, err := Build(root)
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if _, err := g.ExpandOnDemand("a", nil); err == nil {
+		t.Fatal("expected error for empty overrides")
+	}
+}
+
+func TestExpandOnDemand_NameIsDeterministic(t *testing.T) {
+	root := mustRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepShell, Command: "echo a"}}},
+	})
+	for name, p := range root.Puffs {
+		p.Name = name
+		root.Puffs[name] = p
+	}
+	g1, _ := Build(root)
+	g2, _ := Build(root)
+
+	name1, err := g1.ExpandOnDemand("a", map[string]string{"B": "2", "A": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name2, err := g2.ExpandOnDemand("a", map[string]string{"A": "1", "B": "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// map iteration order must not leak into the branch name - same
+	// override set, given in a different order, must produce the
+	// same name.
+	if name1 != name2 {
+		t.Fatalf("branch name must be order-independent: got %q vs %q", name1, name2)
+	}
+}
