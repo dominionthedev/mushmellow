@@ -6,6 +6,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `mushmellow run <puff> --branch KEY=VALUE` (repeatable): on-demand
+  branching, wired to `Graph.ExpandOnDemand`. Reuses the exact same
+  `ExpandPuff` mechanism static (`branch: matrix:`) branching already
+  uses — the two never diverge into separate code paths. Ephemeral:
+  the variant exists only for this one invocation, never written back
+  into the workspace file. Branch name is a deterministic,
+  order-independent join of the override keys/values, so the same
+  override set given in any flag order produces the same name.
+  Verified end to end: the override reaches the actual running
+  process's environment, not just the recorded state.
+  Scope note, stated in code and here: on-demand branching branches
+  the invoked puff itself; it does not cascade to whatever might
+  depend on it (unlike static branching, which does cascade downstream
+  — see `Graph.ExpandOnDemand`'s doc comment for why that asymmetry is
+  the right default for the CLI use case, and where to extend it if a
+  real workflow needs the cascade too).
 - `Skipped` — a genuine sixth status, distinct from `Blocked`.
   `Blocked` now means an actual failure occurred somewhere in the
   chain; `Skipped` means nothing failed, the puff just never ran (an
@@ -89,8 +105,3 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   puff (true diamond convergence across two branch sources) is
   undefined behavior. Mixed branched + unbranched dependencies on one
   node are handled correctly.
-- No `when:` external preconditions yet (file content, env, command
-  exit, port reachability).
-- On-demand (CLI-driven, ephemeral) branching is not wired to a flag
-  yet, though the underlying `ExpandPuff` function is shared and ready
-  for it.
