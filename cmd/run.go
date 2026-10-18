@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -23,10 +24,21 @@ mechanism yaml-declared branch: matrices use, but ephemeral and
 scoped to this one invocation: it is never written back into the
 workspace file. Scope note: this branches the invoked puff itself; it
 does not cascade to whatever might depend on it (see
-graph.ExpandOnDemand's doc comment for why that's the right default).`,
+graph.ExpandOnDemand's doc comment for why that's the right default).
+
+--json prints the full Runtime State (internal/state.Run) as JSON on
+stdout instead of the human table, and nothing else - no tail line,
+no incidental prints - so it's safe to pipe into another tool. Exit
+code still reflects the invoked puff's outcome either way (0 for
+success/recovered, 1 otherwise), so --json doesn't change what a
+script checking $? sees.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		puffName := args[0]
+		asJSON, err := cmd.Flags().GetBool("json")
+		if err != nil {
+			return err
+		}
 
 		overrides, err := cmd.Flags().GetStringToString("branch")
 		if err != nil {
@@ -57,16 +69,32 @@ graph.ExpandOnDemand's doc comment for why that's the right default).`,
 			if err != nil {
 				return fmt.Errorf("--branch: %w", err)
 			}
-			fmt.Printf("on-demand branch: %s -> %s (%v)\n", puffName, target, overrides)
+			if !asJSON {
+				fmt.Printf("on-demand branch: %s -> %s (%v)\n", puffName, target, overrides)
+			}
 		}
 
 		d := scheduler.New(root, g)
+		if !asJSON {
+			// Live step output only in human mode - --json's whole
+			// point is that stdout carries exactly one parseable
+			// object and nothing else.
+			d.Output = os.Stdout
+		}
 		result, runErr := d.Run(target)
 		if result == nil {
 			return runErr
 		}
 
-		printReport(result)
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(result); err != nil {
+				return fmt.Errorf("encoding result as json: %w", err)
+			}
+		} else {
+			printReport(result)
+		}
 
 		if runErr != nil {
 			return runErr
@@ -105,5 +133,6 @@ func printReport(r *state.Run) {
 
 func init() {
 	runCmd.Flags().StringToString("branch", nil, "override a field for this run only, repeatable (KEY=VALUE)")
+	runCmd.Flags().Bool("json", false, "print the full Runtime State as JSON instead of the human table")
 	rootCmd.AddCommand(runCmd)
 }

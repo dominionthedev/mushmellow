@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `--json` on `run` and `validate`: stdout carries exactly one JSON
+  object and nothing else — the full Runtime State for `run`, the
+  expanded node set for `validate`. Exit codes are the same in either
+  mode. With `--branch`, the variant that ran is in `invoked_puff`.
+- `mushmellow version` and `--version`. The version is injected at
+  build time via `-ldflags`; a plain `go build` reports `dev`.
+- `Dispatcher.Output`: step output (messages, shell stdout/stderr,
+  and member calls) streams live in human mode instead of only
+  reaching the log files. Unset, the scheduler writes to no stream.
 - `mushmellow run <puff> --branch KEY=VALUE` (repeatable): on-demand
   branching, wired to `Graph.ExpandOnDemand`. Reuses the exact same
   `ExpandPuff` mechanism static (`branch: matrix:`) branching already
@@ -73,6 +82,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`true`/`false`/`echo`), so `run` behavior can be exercised without
   cargo/go being installed — `examples/basic` stays illustrative-only,
   it's never actually executed.
+
+### Changed
+- Errors are one line on stderr (`mushmellow: ...`), without cobra's
+  usage block or a second copy of the message.
+
+### Removed
+- `--verbose`/`-v`: it was declared but nothing read it.
 
 ### Fixed
 - `evaluateReadiness` used to short-circuit to `ready=true` for any
