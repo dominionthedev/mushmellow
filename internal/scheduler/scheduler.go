@@ -7,6 +7,7 @@ package scheduler
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -29,6 +30,19 @@ const haltGrace = 3 * time.Second
 type Dispatcher struct {
 	Root  *workspace.Root
 	Graph *graph.Graph
+
+	// Output, if non-nil, receives a live copy of every step's
+	// output (message text, and shell stdout/stderr) as it runs, in
+	// addition to the normal per-attempt log file. Left nil, the
+	// Dispatcher never writes anything to any stream on its own -
+	// execution and presentation stay separate, so a caller wanting
+	// structured output only (JSON, piped into another tool) gets
+	// exactly that and nothing else mixed into the stream. The CLI
+	// wires this to os.Stdout for its human-readable report and
+	// leaves it nil for --json. It need not be safe for concurrent
+	// use: writes from parallel puffs are serialized.
+	Output   io.Writer
+	outputMu sync.Mutex // guards writes to Output
 
 	mu      sync.Mutex // guards State and pools bookkeeping below
 	State   *state.Run
@@ -462,6 +476,33 @@ func (d *Dispatcher) checkArtifacts(ps *state.PuffState, node *graph.Node) {
 	d.mu.Unlock()
 }
 
+// stepWriter returns where one puff's step output goes: its log
+// buffer, plus a live copy to Output when that's set. Callers must use
+// the one returned writer for both stdout and stderr - exec.Cmd only
+// guarantees a single writing goroutine when the two are the same
+// value, and logBuf is not safe for more than one.
+func (d *Dispatcher) stepWriter(logBuf *bytes.Buffer) io.Writer {
+	if d.Output == nil {
+		return logBuf
+	}
+	return io.MultiWriter(logBuf, &liveWriter{mu: &d.outputMu, w: d.Output})
+}
+
+// liveWriter serializes writes to a shared Output. Write errors are
+// dropped on purpose: Output is presentation, and a caller's broken
+// stream must not fail a puff or truncate its log.
+type liveWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *liveWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = l.w.Write(p)
+	return len(p), nil
+}
+
 // runSteps executes every step of node in order. Returns
 // cancelled=true if a halt killed the process mid-step.
 func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile, attempt int) (cancelled bool, err error) {
@@ -477,19 +518,19 @@ func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile,
 
 	var logBuf bytes.Buffer
 	defer d.writeLog(name, attempt, &logBuf)
+	out := d.stepWriter(&logBuf)
 
 	for _, step := range node.Puff.Steps {
 		switch step.Kind {
 		case puff.StepMessage:
-			fmt.Fprintln(&logBuf, step.Message)
-			fmt.Println(step.Message)
+			fmt.Fprintln(out, step.Message)
 
 		case puff.StepShell:
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = &logBuf
-			cmd.Stderr = &logBuf
+			cmd.Stdout = out
+			cmd.Stderr = out
 
 			if err := cmd.Start(); err != nil {
 				return false, fmt.Errorf("starting %q: %w", step.Command, err)
@@ -532,16 +573,17 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 		shell = "sh"
 	}
 	var logBuf bytes.Buffer
+	out := d.stepWriter(&logBuf)
 	for _, step := range node.Puff.OnFailure.Steps {
 		switch step.Kind {
 		case puff.StepMessage:
-			fmt.Println(step.Message)
+			fmt.Fprintln(out, step.Message)
 		case puff.StepShell:
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = &logBuf
-			cmd.Stderr = &logBuf
+			cmd.Stdout = out
+			cmd.Stderr = out
 			_ = cmd.Run() // best-effort, see doc comment
 		case puff.StepMember:
 			_ = d.runMemberStep(name, step)
@@ -583,6 +625,11 @@ func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
 	}
 
 	nested := New(memberRoot, memberGraph)
+	if d.Output != nil {
+		// Through d's own lock, since d's other puffs may be writing
+		// to the same Output while the member runs.
+		nested.Output = &liveWriter{mu: &d.outputMu, w: d.Output}
+	}
 	nestedState, err := nested.Run(step.MemberPuff)
 	if err != nil {
 		return fmt.Errorf("member %q::%q: %w", step.Member, step.MemberPuff, err)
