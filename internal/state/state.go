@@ -174,22 +174,71 @@ func NewRunID() string {
 	return hex.EncodeToString(b)
 }
 
-// Save writes the run state to
-// <workspaceDir>/.mushmellow/runs/<run_id>/state.json.
-func (r *Run) Save(workspaceDir string) error {
-	dir := filepath.Join(workspaceDir, ".mushmellow", "runs", r.RunID)
+// Marshal encodes the run as indented JSON. It does not lock: a
+// caller sharing r with other goroutines must hold whatever guards it
+// for the duration of the call.
+func (r *Run) Marshal() ([]byte, error) {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshaling run state: %w", err)
+	}
+	return data, nil
+}
+
+// WriteState atomically replaces
+// <workspaceDir>/.mushmellow/runs/<runID>/state.json with data: the
+// bytes go to a temp file in the same directory, are synced, then
+// renamed over the target. A reader - another process, a daemon
+// client - therefore sees either the previous complete file or the
+// new complete one, never a half-written file. Required once state
+// is written during a run rather than only at the end, since readers
+// can now arrive at any moment.
+func WriteState(workspaceDir, runID string, data []byte) error {
+	dir := filepath.Join(workspaceDir, ".mushmellow", "runs", runID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating run dir: %w", err)
 	}
-	data, err := json.MarshalIndent(r, "", "  ")
+	tmp, err := os.CreateTemp(dir, "state-*.json.tmp")
 	if err != nil {
-		return fmt.Errorf("marshaling run state: %w", err)
+		return fmt.Errorf("creating temp state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("writing %s: %w", tmpName, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("syncing %s: %w", tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("closing %s: %w", tmpName, err)
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod %s: %w", tmpName, err)
 	}
 	path := filepath.Join(dir, "state.json")
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return fmt.Errorf("replacing %s: %w", path, err)
 	}
 	return nil
+}
+
+// Save writes the run state to
+// <workspaceDir>/.mushmellow/runs/<run_id>/state.json, atomically.
+func (r *Run) Save(workspaceDir string) error {
+	data, err := r.Marshal()
+	if err != nil {
+		return err
+	}
+	return WriteState(workspaceDir, r.RunID, data)
 }
 
 // Load reads a previously saved run state by ID.

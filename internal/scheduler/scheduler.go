@@ -45,6 +45,7 @@ type Dispatcher struct {
 	outputMu sync.Mutex // guards writes to Output
 
 	mu      sync.Mutex // guards State and pools bookkeeping below
+	writeMu sync.Mutex // serializes persist() so snapshots hit disk in order
 	State   *state.Run
 	closure map[string]*graph.Node
 	pools   map[string]chan struct{}
@@ -132,18 +133,48 @@ func (d *Dispatcher) Run(invokedPuff string) (*state.Run, error) {
 	}
 
 	dispatchReady()
+	_ = d.persist()
 	completed := 0
 	for completed < len(closure) {
 		<-doneCh
 		completed = d.countTerminal(closure)
 		dispatchReady()
+		_ = d.persist()
 	}
 
+	d.mu.Lock()
 	d.State.EndedAt = time.Now()
-	if err := d.State.Save(d.Root.Dir); err != nil {
+	d.mu.Unlock()
+	if err := d.persist(); err != nil {
 		return d.State, fmt.Errorf("saving run state: %w", err)
 	}
 	return d.State, nil
+}
+
+// persist writes the current Runtime State to disk. Called after every
+// scheduling step, so every status transition becomes visible to
+// readers (a daemon's clients, another process) while the run is still
+// in flight, and a crash mid-run leaves the last known state behind
+// instead of nothing. The snapshot is marshaled under d.mu, but the
+// file write happens outside it - disk I/O must not stall goroutines
+// updating their own puffs. writeMu keeps concurrent calls ordered, so
+// an older snapshot can never land after a newer one.
+//
+// Run drops the error from intermediate calls on purpose: a failed
+// one is not worth aborting the run over, and a persistent problem
+// (read-only disk, no space) will surface from its final call.
+func (d *Dispatcher) persist() error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	d.mu.Lock()
+	data, err := d.State.Marshal()
+	runID := d.State.RunID
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return state.WriteState(d.Root.Dir, runID, data)
 }
 
 func (d *Dispatcher) countTerminal(closure map[string]*graph.Node) int {

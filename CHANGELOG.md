@@ -86,6 +86,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - Errors are one line on stderr (`mushmellow: ...`), without cobra's
   usage block or a second copy of the message.
+- Runtime State is now persisted after every scheduling step, not
+  once at the end of a run, and written atomically (temp file in the
+  same directory, fsync, rename). Previously a reader mid-run saw no
+  `state.json` at all and a crash mid-run left no record. Foundation
+  for the control-plane work: a daemon's clients need live state, and
+  supervision will need persisted state to reconcile against after a
+  restart. `state.Run.Marshal` and `state.WriteState` are the new
+  building blocks; `Save` is now a thin wrapper over them.
+  Known limit: a retry in progress inside a single puff is only
+  persisted when that puff's goroutine finishes, not between its
+  attempts.
 
 ### Removed
 - `--verbose`/`-v`: it was declared but nothing read it.
