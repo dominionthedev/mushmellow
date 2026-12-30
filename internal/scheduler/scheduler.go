@@ -6,6 +6,8 @@ package scheduler
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/dominionthedev/mushmellow/internal/graph"
@@ -22,9 +23,9 @@ import (
 	"github.com/dominionthedev/mushmellow/internal/workspace"
 )
 
-// haltGrace is how long a SIGTERM'd process gets before SIGKILL on
-// halt. Deliberately short — halt means "stop now", not "wind down".
-const haltGrace = 3 * time.Second
+// errHalt is the cancellation cause when a failure in halt mode, not
+// the caller, stopped a puff.
+var errHalt = errors.New("halt")
 
 // Dispatcher executes one invocation's dependency closure.
 type Dispatcher struct {
@@ -47,11 +48,15 @@ type Dispatcher struct {
 	mu      sync.Mutex // guards State and pools bookkeeping below
 	writeMu sync.Mutex // serializes persist() so snapshots hit disk in order
 	State   *state.Run
-	closure map[string]*graph.Node
 	pools   map[string]chan struct{}
 
-	runningCmds sync.Map // node name -> *exec.Cmd, for halt cancellation
-	halted      bool
+	// runCtx ends when the caller cancels the run and stops
+	// everything. haltCtx is derived from it, and ends as well when a
+	// failure triggers halt mode; exempt puffs run under runCtx, all
+	// others under haltCtx. See contextFor.
+	runCtx  context.Context
+	haltCtx context.Context
+	halt    context.CancelCauseFunc
 }
 
 // New builds a Dispatcher over an already-built graph.
@@ -59,15 +64,29 @@ func New(root *workspace.Root, g *graph.Graph) *Dispatcher {
 	return &Dispatcher{Root: root, Graph: g}
 }
 
-// Run executes invokedPuff's full dependency closure to completion,
-// persisting Runtime State as it goes. Returns the final state even
-// on failure — a failed run is not a Go error, it's a status.
+// Run is RunContext without a way to cancel.
 func (d *Dispatcher) Run(invokedPuff string) (*state.Run, error) {
+	return d.RunContext(context.Background(), invokedPuff)
+}
+
+// RunContext executes invokedPuff's full dependency closure to
+// completion, persisting Runtime State as it goes. Returns the final
+// state even on failure — a failed run is not a Go error, it's a
+// status.
+//
+// Cancelling ctx is the same kind of outcome: running commands are
+// stopped, puffs that didn't finish end Cancelled, and the complete
+// state is saved and returned. Nothing new starts after that, cleanup
+// puffs (on: failure/always) and self-handlers included - unlike halt,
+// which lets those run.
+func (d *Dispatcher) RunContext(ctx context.Context, invokedPuff string) (*state.Run, error) {
+	d.setContext(ctx)
+	defer d.halt(nil)
+
 	closure, err := d.Graph.Closure(invokedPuff)
 	if err != nil {
 		return nil, err
 	}
-	d.closure = closure
 
 	d.State = &state.Run{
 		RunID:         state.NewRunID(),
@@ -109,6 +128,11 @@ func (d *Dispatcher) Run(invokedPuff string) (*state.Run, error) {
 				continue
 			}
 			ready, reason, doomedStatus := d.evaluateReadiness(node)
+			if d.runCtx.Err() != nil {
+				// Checked after evaluating, since a when: command
+				// may have been what the cancellation interrupted.
+				ready, reason, doomedStatus = false, cancelReason(d.runCtx, "never dispatched"), state.Cancelled
+			}
 			if doomedStatus != "" {
 				d.mu.Lock()
 				ps.Status = doomedStatus
@@ -239,7 +263,7 @@ func (d *Dispatcher) evaluateReadiness(node *graph.Node) (ready bool, reason str
 	// run while holding d.mu, or every other goroutine trying to
 	// update its own PuffState stalls behind it.
 	if len(node.Puff.When) > 0 {
-		met, unmetReason := evaluateCriteria(d.Root.Dir, node.Puff.When)
+		met, unmetReason := evaluateCriteria(d.runCtx, d.Root.Dir, node.Puff.When)
 		if !met {
 			return false, unmetReason, state.Skipped
 		}
@@ -255,9 +279,9 @@ func (d *Dispatcher) evaluateReadiness(node *graph.Node) (ready bool, reason str
 // change between parse and dispatch. A snapshot taken once here is
 // the answer committed to; this node will not be re-checked later if
 // the world changes after this call.
-func evaluateCriteria(workspaceDir string, criteria []puff.Criterion) (met bool, unmetReason string) {
+func evaluateCriteria(ctx context.Context, workspaceDir string, criteria []puff.Criterion) (met bool, unmetReason string) {
 	for _, c := range criteria {
-		ok, err := evaluateCriterion(workspaceDir, c)
+		ok, err := evaluateCriterion(ctx, workspaceDir, c)
 		if err != nil {
 			return false, fmt.Sprintf("when: %s (error: %v)", c.Describe(), err)
 		}
@@ -268,7 +292,7 @@ func evaluateCriteria(workspaceDir string, criteria []puff.Criterion) (met bool,
 	return true, ""
 }
 
-func evaluateCriterion(workspaceDir string, c puff.Criterion) (bool, error) {
+func evaluateCriterion(ctx context.Context, workspaceDir string, c puff.Criterion) (bool, error) {
 	switch c.Kind {
 	case puff.CriterionFileContains:
 		path := c.Path
@@ -294,11 +318,12 @@ func evaluateCriterion(workspaceDir string, c puff.Criterion) (bool, error) {
 
 	case puff.CriterionCommandOK:
 		cmd := exec.Command("sh", "-c", c.Command)
-		return cmd.Run() == nil, nil
+		return runProcess(ctx, cmd, nil) == nil, nil
 
 	case puff.CriterionPortOpen:
 		addr := fmt.Sprintf("%s:%d", c.Host, c.Port)
-		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		dialer := net.Dialer{Timeout: 2 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return false, nil // unreachable is "not met", not an error
 		}
@@ -361,19 +386,23 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 	ps := d.State.Puffs[name]
 	prof := d.resolveProfile(node.Puff.Profile)
 
-	sem := d.pools[prof.Name]
-	sem <- struct{}{}
-	defer func() { <-sem }()
-
-	d.mu.Lock()
-	halted := d.halted
-	d.mu.Unlock()
-	if halted && !d.isExempt(node) {
+	ctx := d.contextFor(node)
+	cancelled := func(what string) {
 		d.mu.Lock()
 		ps.Status = state.Cancelled
-		ps.Reason = "halt: never dispatched"
+		ps.Reason = cancelReason(ctx, what)
 		ps.EndedAt = time.Now()
 		d.mu.Unlock()
+	}
+
+	sem := d.pools[prof.Name]
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		cancelled("never dispatched")
 		return
 	}
 
@@ -381,16 +410,14 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		rec := state.Attempt{Attempt: attempt, StartedAt: time.Now()}
-		cancelled, err := d.runSteps(name, node, prof, attempt)
+		killed, err := d.runSteps(ctx, name, node, prof, attempt)
 		rec.EndedAt = time.Now()
-		if cancelled {
+		if killed {
 			rec.Status = state.Cancelled
 			d.mu.Lock()
 			ps.Attempts = append(ps.Attempts, rec)
-			ps.Status = state.Cancelled
-			ps.Reason = "halt: killed mid-execution"
-			ps.EndedAt = time.Now()
 			d.mu.Unlock()
+			cancelled("killed mid-execution")
 			return
 		}
 		if err == nil {
@@ -410,7 +437,12 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 		d.mu.Unlock()
 		lastErr = err
 		if attempt < maxAttempts {
-			time.Sleep(backoffFunc(attempt))
+			select {
+			case <-time.After(backoffFunc(attempt)):
+			case <-ctx.Done():
+				cancelled("stopped before a retry")
+				return
+			}
 		}
 	}
 
@@ -420,9 +452,12 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 	// blocking dependents or ending the run.
 	finalStatus := state.Failed
 	var handled *state.SelfHandlerResult
-	if node.Puff.OnFailure != nil {
-		d.runHandlerSteps(name, node, prof)
-		handled = &state.SelfHandlerResult{Fired: true, Recovered: node.Puff.OnFailure.Recover}
+	if node.Puff.OnFailure != nil && d.runCtx.Err() == nil {
+		d.runHandlerSteps(d.runCtx, name, node, prof)
+		// A handler cut short by the run being cancelled can't claim
+		// to have recovered anything.
+		recovered := node.Puff.OnFailure.Recover && d.runCtx.Err() == nil
+		handled = &state.SelfHandlerResult{Fired: true, Recovered: recovered}
 		if handled.Recovered {
 			finalStatus = state.Recovered
 		}
@@ -435,7 +470,7 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 	d.mu.Unlock()
 
 	if finalStatus == state.Failed && d.Root.EffectiveOnFailure() == workspace.Halt {
-		d.triggerHalt()
+		d.halt(errHalt)
 	}
 	_ = lastErr
 }
@@ -447,36 +482,28 @@ var backoffFunc = func(attempt int) time.Duration {
 	return time.Duration(attempt) * 2 * time.Second
 }
 
-// triggerHalt stops new non-exempt dispatch and signals every
-// currently running non-exempt process to terminate, with a grace
-// period before a hard kill.
-func (d *Dispatcher) triggerHalt() {
-	d.mu.Lock()
-	if d.halted {
-		d.mu.Unlock()
-		return
-	}
-	d.halted = true
-	d.mu.Unlock()
+// setContext derives the run's two cancellation scopes from ctx.
+func (d *Dispatcher) setContext(ctx context.Context) {
+	d.runCtx = ctx
+	d.haltCtx, d.halt = context.WithCancelCause(ctx)
+}
 
-	d.runningCmds.Range(func(key, value any) bool {
-		name := key.(string)
-		cmd := value.(*exec.Cmd)
-		node := d.closure[name]
-		if node != nil && d.isExempt(node) {
-			return true
-		}
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			go func(c *exec.Cmd) {
-				time.Sleep(haltGrace)
-				if c.ProcessState == nil {
-					_ = c.Process.Kill()
-				}
-			}(cmd)
-		}
-		return true
-	})
+// contextFor returns the context node's steps run under: exempt puffs
+// survive a halt, but nothing survives the run being cancelled.
+func (d *Dispatcher) contextFor(node *graph.Node) context.Context {
+	if d.isExempt(node) {
+		return d.runCtx
+	}
+	return d.haltCtx
+}
+
+// cancelReason explains a Cancelled status: who cancelled, and what
+// the puff was doing at the time.
+func cancelReason(ctx context.Context, what string) string {
+	if errors.Is(context.Cause(ctx), errHalt) {
+		return "halt: " + what
+	}
+	return "run cancelled: " + what
 }
 
 // checkArtifacts records whether every declared artifact path exists.
@@ -505,10 +532,9 @@ func (d *Dispatcher) checkArtifacts(ps *state.PuffState, node *graph.Node) {
 }
 
 // stepWriter returns where one puff's step output goes: its log
-// buffer, plus a live copy to Output when that's set. Callers must use
-// the one returned writer for both stdout and stderr - exec.Cmd only
-// guarantees a single writing goroutine when the two are the same
-// value, and logBuf is not safe for more than one.
+// buffer, plus a live copy to Output when that's set. Not safe for
+// concurrent use, since logBuf isn't: runProcess feeds it stdout and
+// stderr through a single pipe.
 func (d *Dispatcher) stepWriter(logBuf *bytes.Buffer) io.Writer {
 	if d.Output == nil {
 		return logBuf
@@ -532,8 +558,8 @@ func (l *liveWriter) Write(p []byte) (int, error) {
 }
 
 // runSteps executes every step of node in order. Returns
-// cancelled=true if a halt killed the process mid-step.
-func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile, attempt int) (cancelled bool, err error) {
+// cancelled=true if ctx ended before they all finished.
+func (d *Dispatcher) runSteps(ctx context.Context, name string, node *graph.Node, prof *puff.Profile, attempt int) (cancelled bool, err error) {
 	env := buildEnv(prof, node.Puff.BranchOverrides)
 	dir := prof.Cwd
 	if dir == "" {
@@ -549,6 +575,9 @@ func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile,
 	out := d.stepWriter(&logBuf)
 
 	for _, step := range node.Puff.Steps {
+		if ctx.Err() != nil {
+			return true, nil
+		}
 		switch step.Kind {
 		case puff.StepMessage:
 			fmt.Fprintln(out, step.Message)
@@ -557,28 +586,18 @@ func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile,
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = out
-			cmd.Stderr = out
-
-			if err := cmd.Start(); err != nil {
-				return false, fmt.Errorf("starting %q: %w", step.Command, err)
-			}
-			d.runningCmds.Store(name, cmd)
-			waitErr := cmd.Wait()
-			d.runningCmds.Delete(name)
-
-			d.mu.Lock()
-			halted := d.halted
-			d.mu.Unlock()
-			if waitErr != nil && halted && !d.isExempt(node) {
-				return true, nil
-			}
-			if waitErr != nil {
-				return false, fmt.Errorf("step %q: %w", step.Command, waitErr)
+			if err := runProcess(ctx, cmd, out); err != nil {
+				if ctx.Err() != nil {
+					return true, nil
+				}
+				return false, fmt.Errorf("step %q: %w", step.Command, err)
 			}
 
 		case puff.StepMember:
-			if err := d.runMemberStep(name, step); err != nil {
+			if err := d.runMemberStep(ctx, name, step); err != nil {
+				if ctx.Err() != nil {
+					return true, nil
+				}
 				return false, err
 			}
 		}
@@ -590,7 +609,7 @@ func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile,
 // failure inside the handler itself is logged, not further escalated
 // — designing nested handler-of-a-handler failure is out of scope
 // for v1 and flagged as such.
-func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.Profile) {
+func (d *Dispatcher) runHandlerSteps(ctx context.Context, name string, node *graph.Node, prof *puff.Profile) {
 	env := buildEnv(prof, node.Puff.BranchOverrides)
 	dir := prof.Cwd
 	if dir == "" {
@@ -610,11 +629,9 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = out
-			cmd.Stderr = out
-			_ = cmd.Run() // best-effort, see doc comment
+			_ = runProcess(ctx, cmd, out) // best-effort, see doc comment
 		case puff.StepMember:
-			_ = d.runMemberStep(name, step)
+			_ = d.runMemberStep(ctx, name, step)
 		}
 	}
 	d.writeLog(name+"-handler", 1, &logBuf)
@@ -624,7 +641,7 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 // workspace's own dependency closure. Members are self-contained: a
 // nested Dispatcher and its own Runtime State, referenced (not
 // inlined) from the parent's PuffState.MemberCalls.
-func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
+func (d *Dispatcher) runMemberStep(ctx context.Context, parentPuff string, step puff.Step) error {
 	memberDir := filepath.Join(d.Root.Dir, step.Member)
 	memberRootPath, err := workspace.FindMemberFile(memberDir)
 	if err != nil {
@@ -648,7 +665,7 @@ func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
 		// to the same Output while the member runs.
 		nested.Output = &liveWriter{mu: &d.outputMu, w: d.Output}
 	}
-	nestedState, err := nested.Run(step.MemberPuff)
+	nestedState, err := nested.RunContext(ctx, step.MemberPuff)
 	if err != nil {
 		return fmt.Errorf("member %q::%q: %w", step.Member, step.MemberPuff, err)
 	}
