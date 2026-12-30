@@ -61,6 +61,12 @@ puff sandboxed, run mushmellow inside something that provides that
 Needs Go 1.22 or newer.
 
 ```bash
+go install github.com/dominionthedev/mushmellow@latest
+```
+
+Or from a clone:
+
+```bash
 git clone https://github.com/dominionthedev/mushmellow
 cd mushmellow
 make build
@@ -68,9 +74,6 @@ make build
 
 That gives you `bin/mushmellow`. `make install` also copies it to
 `/usr/local/bin`, which may need `sudo`.
-
-`go install ...@latest` doesn't work yet: Go refuses it for modules
-with `replace` directives, which `go.mod` currently has.
 
 Tested on Linux. It also builds for macOS and Windows, but isn't tested
 there. On Windows, stopping a run only stops the shell, not the commands

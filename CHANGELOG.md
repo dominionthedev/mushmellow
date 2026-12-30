@@ -111,6 +111,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--verbose`/`-v`: it was declared but nothing read it.
 
 ### Fixed
+- `go install github.com/dominionthedev/mushmellow@latest` works. Go
+  refuses to install a module whose `go.mod` has `replace` directives,
+  so both are gone.
+- Some malformed workspace files crashed mushmellow instead of
+  reporting a parse error. One of those directives pinned `yaml.v3` to
+  a commit just before v3.0.1, which has the fix.
 - `on_failure: halt` signalled only the shell, so the commands it had
   started kept running and held the run open. It now stops the whole
   process group, and reaches into member calls and retry backoff.
