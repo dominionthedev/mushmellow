@@ -7,6 +7,7 @@ package scheduler
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -30,7 +31,21 @@ type Dispatcher struct {
 	Root  *workspace.Root
 	Graph *graph.Graph
 
+	// Output, if non-nil, receives a live copy of every step's
+	// output (message text, and shell stdout/stderr) as it runs, in
+	// addition to the normal per-attempt log file. Left nil, the
+	// Dispatcher never writes anything to any stream on its own -
+	// execution and presentation stay separate, so a caller wanting
+	// structured output only (JSON, piped into another tool) gets
+	// exactly that and nothing else mixed into the stream. The CLI
+	// wires this to os.Stdout for its human-readable report and
+	// leaves it nil for --json. It need not be safe for concurrent
+	// use: writes from parallel puffs are serialized.
+	Output   io.Writer
+	outputMu sync.Mutex // guards writes to Output
+
 	mu      sync.Mutex // guards State and pools bookkeeping below
+	writeMu sync.Mutex // serializes persist() so snapshots hit disk in order
 	State   *state.Run
 	closure map[string]*graph.Node
 	pools   map[string]chan struct{}
@@ -118,18 +133,48 @@ func (d *Dispatcher) Run(invokedPuff string) (*state.Run, error) {
 	}
 
 	dispatchReady()
+	_ = d.persist()
 	completed := 0
 	for completed < len(closure) {
 		<-doneCh
 		completed = d.countTerminal(closure)
 		dispatchReady()
+		_ = d.persist()
 	}
 
+	d.mu.Lock()
 	d.State.EndedAt = time.Now()
-	if err := d.State.Save(d.Root.Dir); err != nil {
+	d.mu.Unlock()
+	if err := d.persist(); err != nil {
 		return d.State, fmt.Errorf("saving run state: %w", err)
 	}
 	return d.State, nil
+}
+
+// persist writes the current Runtime State to disk. Called after every
+// scheduling step, so every status transition becomes visible to
+// readers (a daemon's clients, another process) while the run is still
+// in flight, and a crash mid-run leaves the last known state behind
+// instead of nothing. The snapshot is marshaled under d.mu, but the
+// file write happens outside it - disk I/O must not stall goroutines
+// updating their own puffs. writeMu keeps concurrent calls ordered, so
+// an older snapshot can never land after a newer one.
+//
+// Run drops the error from intermediate calls on purpose: a failed
+// one is not worth aborting the run over, and a persistent problem
+// (read-only disk, no space) will surface from its final call.
+func (d *Dispatcher) persist() error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	d.mu.Lock()
+	data, err := d.State.Marshal()
+	runID := d.State.RunID
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return state.WriteState(d.Root.Dir, runID, data)
 }
 
 func (d *Dispatcher) countTerminal(closure map[string]*graph.Node) int {
@@ -350,12 +395,12 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 		}
 		if err == nil {
 			rec.Status = state.Success
+			d.checkArtifacts(ps, node)
 			d.mu.Lock()
 			ps.Attempts = append(ps.Attempts, rec)
 			ps.Status = state.Success
 			ps.EndedAt = time.Now()
 			d.mu.Unlock()
-			d.checkArtifacts(ps, node)
 			return
 		}
 		rec.Status = state.Failed
@@ -369,28 +414,25 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 		}
 	}
 
-	// exhausted retries
-	d.mu.Lock()
-	ps.Status = state.Failed
-	d.mu.Unlock()
+	// Exhausted retries. The puff stays Running until its handler and
+	// artifact check are done, and the terminal status is the last
+	// thing written: the dispatch loop acts on it immediately, by
+	// blocking dependents or ending the run.
+	finalStatus := state.Failed
+	var handled *state.SelfHandlerResult
 	if node.Puff.OnFailure != nil {
-		fired := state.SelfHandlerResult{Fired: true}
 		d.runHandlerSteps(name, node, prof)
-		if node.Puff.OnFailure.Recover {
-			fired.Recovered = true
-			d.mu.Lock()
-			ps.Status = state.Recovered
-			d.mu.Unlock()
+		handled = &state.SelfHandlerResult{Fired: true, Recovered: node.Puff.OnFailure.Recover}
+		if handled.Recovered {
+			finalStatus = state.Recovered
 		}
-		d.mu.Lock()
-		ps.SelfHandler = &fired
-		d.mu.Unlock()
 	}
-	d.mu.Lock()
-	ps.EndedAt = time.Now()
-	finalStatus := ps.Status
-	d.mu.Unlock()
 	d.checkArtifacts(ps, node)
+	d.mu.Lock()
+	ps.SelfHandler = handled
+	ps.Status = finalStatus
+	ps.EndedAt = time.Now()
+	d.mu.Unlock()
 
 	if finalStatus == state.Failed && d.Root.EffectiveOnFailure() == workspace.Halt {
 		d.triggerHalt()
@@ -462,6 +504,33 @@ func (d *Dispatcher) checkArtifacts(ps *state.PuffState, node *graph.Node) {
 	d.mu.Unlock()
 }
 
+// stepWriter returns where one puff's step output goes: its log
+// buffer, plus a live copy to Output when that's set. Callers must use
+// the one returned writer for both stdout and stderr - exec.Cmd only
+// guarantees a single writing goroutine when the two are the same
+// value, and logBuf is not safe for more than one.
+func (d *Dispatcher) stepWriter(logBuf *bytes.Buffer) io.Writer {
+	if d.Output == nil {
+		return logBuf
+	}
+	return io.MultiWriter(logBuf, &liveWriter{mu: &d.outputMu, w: d.Output})
+}
+
+// liveWriter serializes writes to a shared Output. Write errors are
+// dropped on purpose: Output is presentation, and a caller's broken
+// stream must not fail a puff or truncate its log.
+type liveWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *liveWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = l.w.Write(p)
+	return len(p), nil
+}
+
 // runSteps executes every step of node in order. Returns
 // cancelled=true if a halt killed the process mid-step.
 func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile, attempt int) (cancelled bool, err error) {
@@ -477,19 +546,19 @@ func (d *Dispatcher) runSteps(name string, node *graph.Node, prof *puff.Profile,
 
 	var logBuf bytes.Buffer
 	defer d.writeLog(name, attempt, &logBuf)
+	out := d.stepWriter(&logBuf)
 
 	for _, step := range node.Puff.Steps {
 		switch step.Kind {
 		case puff.StepMessage:
-			fmt.Fprintln(&logBuf, step.Message)
-			fmt.Println(step.Message)
+			fmt.Fprintln(out, step.Message)
 
 		case puff.StepShell:
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = &logBuf
-			cmd.Stderr = &logBuf
+			cmd.Stdout = out
+			cmd.Stderr = out
 
 			if err := cmd.Start(); err != nil {
 				return false, fmt.Errorf("starting %q: %w", step.Command, err)
@@ -532,16 +601,17 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 		shell = "sh"
 	}
 	var logBuf bytes.Buffer
+	out := d.stepWriter(&logBuf)
 	for _, step := range node.Puff.OnFailure.Steps {
 		switch step.Kind {
 		case puff.StepMessage:
-			fmt.Println(step.Message)
+			fmt.Fprintln(out, step.Message)
 		case puff.StepShell:
 			cmd := exec.Command(shell, "-c", step.Command)
 			cmd.Env = env
 			cmd.Dir = dir
-			cmd.Stdout = &logBuf
-			cmd.Stderr = &logBuf
+			cmd.Stdout = out
+			cmd.Stderr = out
 			_ = cmd.Run() // best-effort, see doc comment
 		case puff.StepMember:
 			_ = d.runMemberStep(name, step)
@@ -556,19 +626,9 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 // inlined) from the parent's PuffState.MemberCalls.
 func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
 	memberDir := filepath.Join(d.Root.Dir, step.Member)
-	memberRootPath, err := workspace.FindWorkspaceRoot(memberDir)
+	memberRootPath, err := workspace.FindMemberFile(memberDir)
 	if err != nil {
-		// members are marked by *.mushmellow.yaml, not mushmellow.yaml;
-		// look for that directly instead of walking upward, which
-		// could otherwise escape into the parent workspace.
-		memberRootPath = ""
-	}
-	if memberRootPath == "" {
-		candidates, globErr := filepath.Glob(filepath.Join(memberDir, "*.mushmellow.yaml"))
-		if globErr != nil || len(candidates) == 0 {
-			return fmt.Errorf("member %q: no *.mushmellow.yaml found", step.Member)
-		}
-		memberRootPath = candidates[0]
+		return fmt.Errorf("member %q: %w", step.Member, err)
 	}
 
 	memberRoot, err := workspace.ParseFile(memberRootPath)
@@ -583,6 +643,11 @@ func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
 	}
 
 	nested := New(memberRoot, memberGraph)
+	if d.Output != nil {
+		// Through d's own lock, since d's other puffs may be writing
+		// to the same Output while the member runs.
+		nested.Output = &liveWriter{mu: &d.outputMu, w: d.Output}
+	}
 	nestedState, err := nested.Run(step.MemberPuff)
 	if err != nil {
 		return fmt.Errorf("member %q::%q: %w", step.Member, step.MemberPuff, err)

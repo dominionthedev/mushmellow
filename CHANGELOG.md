@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `--json` on `run` and `validate`: stdout carries exactly one JSON
+  object and nothing else — the full Runtime State for `run`, the
+  expanded node set for `validate`. Exit codes are the same in either
+  mode. With `--branch`, the variant that ran is in `invoked_puff`.
+- `mushmellow version` and `--version`. The version is injected at
+  build time via `-ldflags`; a plain `go build` reports `dev`.
+- `Dispatcher.Output`: step output (messages, shell stdout/stderr,
+  and member calls) streams live in human mode instead of only
+  reaching the log files. Unset, the scheduler writes to no stream.
 - `mushmellow run <puff> --branch KEY=VALUE` (repeatable): on-demand
   branching, wired to `Graph.ExpandOnDemand`. Reuses the exact same
   `ExpandPuff` mechanism static (`branch: matrix:`) branching already
@@ -74,7 +83,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cargo/go being installed — `examples/basic` stays illustrative-only,
   it's never actually executed.
 
+### Changed
+- Errors are one line on stderr (`mushmellow: ...`), without cobra's
+  usage block or a second copy of the message.
+- Runtime State is now persisted after every scheduling step, not
+  once at the end of a run, and written atomically (temp file in the
+  same directory, fsync, rename). Previously a reader mid-run saw no
+  `state.json` at all and a crash mid-run left no record. Foundation
+  for the control-plane work: a daemon's clients need live state, and
+  supervision will need persisted state to reconcile against after a
+  restart. `state.Run.Marshal` and `state.WriteState` are the new
+  building blocks; `Save` is now a thin wrapper over them.
+  Known limit: a retry in progress inside a single puff is only
+  persisted when that puff's goroutine finishes, not between its
+  attempts.
+
+### Removed
+- `--verbose`/`-v`: it was declared but nothing read it.
+
 ### Fixed
+- A puff now stays `running` until its self-handler and artifact check
+  finish. It used to turn `failed` first, so if another puff finished
+  meanwhile, dependents were blocked despite `recover: true` and the
+  run could end with the handler still going.
+- `member: path::puff` ran the *parent's* puff of that name: the lookup
+  walked upward from the member's folder and found the parent's
+  `mushmellow.yaml` first. It now searches only the member's own
+  folder, and fails the step if there is no member file there.
 - `evaluateReadiness` used to short-circuit to `ready=true` for any
   puff with zero `depends_on` edges, which meant a dependency-free
   puff with a `when:` block would skip the check entirely and always

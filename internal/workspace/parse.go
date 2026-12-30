@@ -58,6 +58,24 @@ func FindWorkspaceRoot(startDir string) (string, error) {
 	}
 }
 
+// FindMemberFile returns the workspace file of the member in dir: its
+// *.mushmellow.yaml/.yml marker, or else a plain mushmellow.yaml/.yml
+// (a standalone workspace called as a member). Only dir itself is
+// searched. Walking upward like FindWorkspaceRoot would escape into
+// the parent workspace that is making the call.
+func FindMemberFile(dir string) (string, error) {
+	for _, pattern := range []string{"*.mushmellow.yaml", "*.mushmellow.yml", "mushmellow.yaml", "mushmellow.yml"} {
+		matches, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			return "", fmt.Errorf("looking for a member file in %s: %w", dir, err)
+		}
+		if len(matches) > 0 {
+			return matches[0], nil
+		}
+	}
+	return "", fmt.Errorf("no *.mushmellow.yaml found in %s", dir)
+}
+
 // DiscoverMembers walks the tree beneath the workspace root looking
 // for *.mushmellow.yaml files (member markers). It stops descending
 // into .mushmellow/, .git/, and any directory that is itself a member

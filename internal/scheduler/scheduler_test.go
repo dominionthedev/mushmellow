@@ -1,9 +1,11 @@
 package scheduler
 
 import (
+	"bytes"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -517,5 +519,176 @@ func TestExecute_Halted_CancelsIndependentPuff(t *testing.T) {
 	}
 	if d.State.Puffs["c"].Reason == "" {
 		t.Fatal("want a reason explaining the cancellation")
+	}
+}
+
+func TestRun_Output_NilByDefault_NoLiveWrites(t *testing.T) {
+	// Regression test for a real bug: StepMessage used to call
+	// fmt.Println directly regardless of Dispatcher.Output, which
+	// broke `run --json`'s guarantee that stdout carries exactly one
+	// parseable object. Output must be opt-in.
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepMessage, Message: "hello"}, shell("true")}},
+	})
+	// Dispatcher.Output left nil deliberately - this is the default
+	// New() produces, and defaults must stay silent.
+	r := buildAndRun(t, root, "a")
+	if r.Puffs["a"].Status != state.Success {
+		t.Fatalf("want success, got %s", r.Puffs["a"].Status)
+	}
+	// No assertion possible on "nothing was printed to os.Stdout"
+	// without capturing the process's real stdout, which the other
+	// tests in this file don't do either - this test instead proves
+	// the puff runs correctly with Output unset, the common path, and
+	// the next test proves what Output=io.Writer actually captures.
+}
+
+func TestRun_Output_CapturesMessageAndShellOutput(t *testing.T) {
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{
+			{Kind: puff.StepMessage, Message: "hello from message"},
+			shell("echo hello from shell"),
+		}},
+	})
+	g, err := graph.Build(root)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var buf bytes.Buffer
+	d := New(root, g)
+	d.Output = &buf
+
+	r, err := d.Run("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Puffs["a"].Status != state.Success {
+		t.Fatalf("want success, got %s", r.Puffs["a"].Status)
+	}
+
+	got := buf.String()
+	if !strings.Contains(got, "hello from message") {
+		t.Errorf("Output should capture message step text, got: %q", got)
+	}
+	if !strings.Contains(got, "hello from shell") {
+		t.Errorf("Output should capture shell step stdout, got: %q", got)
+	}
+}
+
+func TestRun_Output_SelfHandlerMessageCaptured(t *testing.T) {
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a": {
+			Steps: []puff.Step{shell("false")},
+			OnFailure: &puff.OnFailure{Steps: []puff.Step{
+				{Kind: puff.StepMessage, Message: "handler ran"},
+			}},
+		},
+	})
+	g, err := graph.Build(root)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var buf bytes.Buffer
+	d := New(root, g)
+	d.Output = &buf
+
+	r, err := d.Run("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Puffs["a"].Status != state.Failed {
+		t.Fatalf("want failed, got %s", r.Puffs["a"].Status)
+	}
+	if !strings.Contains(buf.String(), "handler ran") {
+		t.Errorf("Output should capture self-handler message text, got: %q", buf.String())
+	}
+}
+
+func TestRun_Output_StdoutAndStderrShareOneWriter(t *testing.T) {
+	// Regression test: giving exec.Cmd two different writers for
+	// Stdout and Stderr makes it copy them from two goroutines, which
+	// both wrote to the same unsynchronized log buffer. Only -race
+	// reports that reliably; the line counts catch lost writes.
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{shell("for i in 1 2 3 4 5 6 7 8 9 10; do echo out; echo err >&2; done")}},
+	})
+	g, err := graph.Build(root)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var buf bytes.Buffer
+	d := New(root, g)
+	d.Output = &buf
+	r, err := d.Run("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	log, err := os.ReadFile(state.LogPath(root.Dir, r.RunID, "a", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for where, got := range map[string]string{"Output": buf.String(), "log file": string(log)} {
+		if out, errs := strings.Count(got, "out\n"), strings.Count(got, "err\n"); out != 10 || errs != 10 {
+			t.Errorf("%s: want 10 out and 10 err lines, got %d and %d", where, out, errs)
+		}
+	}
+}
+
+func TestRun_Output_ConcurrentPuffs(t *testing.T) {
+	// Puffs run in parallel but share one Output, which callers are
+	// not required to make safe for concurrent use (-race checks it).
+	noisy := []puff.Step{shell("for i in 1 2 3 4 5 6 7 8 9 10; do echo line; done")}
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a":    {Profile: "wide", Steps: noisy},
+		"b":    {Profile: "wide", Steps: noisy},
+		"c":    {Profile: "wide", Steps: noisy},
+		"last": {Steps: noisy, DependsOn: []puff.DependsOn{{Puff: "a"}, {Puff: "b"}, {Puff: "c"}}},
+	})
+	root.Profiles = map[string]puff.Profile{"wide": {Name: "wide", Pool: 3}}
+	g, err := graph.Build(root)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var buf bytes.Buffer
+	d := New(root, g)
+	d.Output = &buf
+	if _, err := d.Run("last"); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "line\n"); n != 40 {
+		t.Errorf("want 40 lines, got %d", n)
+	}
+}
+
+func TestRun_Output_IncludesMemberSteps(t *testing.T) {
+	// A member call runs in a nested Dispatcher, which must inherit
+	// Output or everything the member prints vanishes from the
+	// caller's live output.
+	root := newTestRoot(t, map[string]puff.Puff{
+		"a": {Steps: []puff.Step{{Kind: puff.StepMember, Member: "sub", MemberPuff: "b"}}},
+	})
+	memberDir := filepath.Join(root.Dir, "sub")
+	if err := os.MkdirAll(memberDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "puffs:\n  b:\n    steps:\n      - echo: member message\n      - run: echo member shell\n"
+	if err := os.WriteFile(filepath.Join(memberDir, "sub.mushmellow.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g, err := graph.Build(root)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var buf bytes.Buffer
+	d := New(root, g)
+	d.Output = &buf
+	if _, err := d.Run("a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"member message", "member shell"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("Output should include %q from the member, got: %q", want, buf.String())
+		}
 	}
 }
