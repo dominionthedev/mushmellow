@@ -102,6 +102,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--verbose`/`-v`: it was declared but nothing read it.
 
 ### Fixed
+- A puff now stays `running` until its self-handler and artifact check
+  finish. It used to turn `failed` first, so if another puff finished
+  meanwhile, dependents were blocked despite `recover: true` and the
+  run could end with the handler still going.
 - `member: path::puff` ran the *parent's* puff of that name: the lookup
   walked upward from the member's folder and found the parent's
   `mushmellow.yaml` first. It now searches only the member's own

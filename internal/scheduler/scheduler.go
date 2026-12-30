@@ -395,12 +395,12 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 		}
 		if err == nil {
 			rec.Status = state.Success
+			d.checkArtifacts(ps, node)
 			d.mu.Lock()
 			ps.Attempts = append(ps.Attempts, rec)
 			ps.Status = state.Success
 			ps.EndedAt = time.Now()
 			d.mu.Unlock()
-			d.checkArtifacts(ps, node)
 			return
 		}
 		rec.Status = state.Failed
@@ -414,28 +414,25 @@ func (d *Dispatcher) execute(name string, node *graph.Node) {
 		}
 	}
 
-	// exhausted retries
-	d.mu.Lock()
-	ps.Status = state.Failed
-	d.mu.Unlock()
+	// Exhausted retries. The puff stays Running until its handler and
+	// artifact check are done, and the terminal status is the last
+	// thing written: the dispatch loop acts on it immediately, by
+	// blocking dependents or ending the run.
+	finalStatus := state.Failed
+	var handled *state.SelfHandlerResult
 	if node.Puff.OnFailure != nil {
-		fired := state.SelfHandlerResult{Fired: true}
 		d.runHandlerSteps(name, node, prof)
-		if node.Puff.OnFailure.Recover {
-			fired.Recovered = true
-			d.mu.Lock()
-			ps.Status = state.Recovered
-			d.mu.Unlock()
+		handled = &state.SelfHandlerResult{Fired: true, Recovered: node.Puff.OnFailure.Recover}
+		if handled.Recovered {
+			finalStatus = state.Recovered
 		}
-		d.mu.Lock()
-		ps.SelfHandler = &fired
-		d.mu.Unlock()
 	}
-	d.mu.Lock()
-	ps.EndedAt = time.Now()
-	finalStatus := ps.Status
-	d.mu.Unlock()
 	d.checkArtifacts(ps, node)
+	d.mu.Lock()
+	ps.SelfHandler = handled
+	ps.Status = finalStatus
+	ps.EndedAt = time.Now()
+	d.mu.Unlock()
 
 	if finalStatus == state.Failed && d.Root.EffectiveOnFailure() == workspace.Halt {
 		d.triggerHalt()

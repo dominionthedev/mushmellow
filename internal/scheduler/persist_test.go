@@ -62,57 +62,31 @@ func TestRun_StateVisibleWhileRunning(t *testing.T) {
 	}
 }
 
-// slowWriter stalls whoever writes to it, without any I/O.
-type slowWriter struct{}
-
-func (slowWriter) Write(p []byte) (int, error) {
-	time.Sleep(600 * time.Millisecond)
-	return len(p), nil
-}
-
-func TestRun_FinalSave_HoldsLockWhilePuffStillWriting(t *testing.T) {
-	// A puff's status goes terminal before its self-handler and
-	// artifact check finish, so Run can reach its final save while
-	// that goroutine is still updating the puff's state. The final
-	// save must marshal under the same lock as every other one; -race
-	// reports it if it doesn't.
-	//
-	// The handler is slowed through Output, not a shell sleep: the
-	// race detector orders any write syscall before a later read, so
-	// reading a shell's pipe after the save would hide the race.
+func TestRun_StaysRunningUntilHandlerFinishes(t *testing.T) {
+	// Regression test: a puff was marked failed before its
+	// self-handler ran. If another puff finished in that window,
+	// dependents were blocked by a failure that was about to be
+	// recovered, and Run returned with the handler still going.
 	root := newTestRoot(t, map[string]puff.Puff{
 		"a": {
 			Steps:     []puff.Step{shell("false")},
-			OnFailure: &puff.OnFailure{Steps: []puff.Step{{Kind: puff.StepMessage, Message: "cleaning up"}}},
+			OnFailure: &puff.OnFailure{Recover: true, Steps: []puff.Step{shell("sleep 0.5")}},
+			Artifacts: []puff.ArtifactDecl{{Path: "missing"}},
 		},
-		"slow": {Profile: "other", Steps: []puff.Step{shell("sleep 0.2")}},
-		"last": {Steps: []puff.Step{shell("true")}, DependsOn: []puff.DependsOn{{Puff: "a"}, {Puff: "slow"}}},
+		"other": {Profile: "wide", Steps: []puff.Step{shell("sleep 0.1")}},
+		"last":  {Profile: "wide", Steps: []puff.Step{shell("true")}, DependsOn: []puff.DependsOn{{Puff: "a"}, {Puff: "other"}}},
 	})
-	root.Profiles = map[string]puff.Profile{"other": {Name: "other", Pool: 1}}
-	g, err := graph.Build(root)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	d := New(root, g)
-	d.Output = slowWriter{}
-	if _, err := d.Run("last"); err != nil {
-		t.Fatal(err)
-	}
+	root.Profiles = map[string]puff.Profile{"wide": {Name: "wide", Pool: 2}}
+	r := buildAndRun(t, root, "last")
 
-	// Let a's goroutine finish: its last write is what -race compares
-	// with the save, and TempDir must not be removed under it. Watch
-	// the handler's log rather than d.State - taking d.mu here would
-	// order the two accesses and hide the race.
-	log := state.LogPath(root.Dir, d.State.RunID, "a-handler", 1)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(log); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("a's handler never finished")
-		}
-		time.Sleep(5 * time.Millisecond)
+	a := r.Puffs["a"]
+	if a.Status != state.Recovered {
+		t.Errorf("a: want recovered, got %s", a.Status)
 	}
-	time.Sleep(50 * time.Millisecond)
+	if a.SelfHandler == nil || len(a.Artifacts) != 1 || a.EndedAt.IsZero() {
+		t.Errorf("a: record is incomplete when Run returns: %+v", a)
+	}
+	if got := r.Puffs["last"].Status; got != state.Success {
+		t.Errorf("last: want success (a recovered), got %s", got)
+	}
 }
