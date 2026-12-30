@@ -102,6 +102,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--verbose`/`-v`: it was declared but nothing read it.
 
 ### Fixed
+- `member: path::puff` ran the *parent's* puff of that name: the lookup
+  walked upward from the member's folder and found the parent's
+  `mushmellow.yaml` first. It now searches only the member's own
+  folder, and fails the step if there is no member file there.
 - `evaluateReadiness` used to short-circuit to `ready=true` for any
   puff with zero `depends_on` edges, which meant a dependency-free
   puff with a `when:` block would skip the check entirely and always

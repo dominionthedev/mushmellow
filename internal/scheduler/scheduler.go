@@ -629,19 +629,9 @@ func (d *Dispatcher) runHandlerSteps(name string, node *graph.Node, prof *puff.P
 // inlined) from the parent's PuffState.MemberCalls.
 func (d *Dispatcher) runMemberStep(parentPuff string, step puff.Step) error {
 	memberDir := filepath.Join(d.Root.Dir, step.Member)
-	memberRootPath, err := workspace.FindWorkspaceRoot(memberDir)
+	memberRootPath, err := workspace.FindMemberFile(memberDir)
 	if err != nil {
-		// members are marked by *.mushmellow.yaml, not mushmellow.yaml;
-		// look for that directly instead of walking upward, which
-		// could otherwise escape into the parent workspace.
-		memberRootPath = ""
-	}
-	if memberRootPath == "" {
-		candidates, globErr := filepath.Glob(filepath.Join(memberDir, "*.mushmellow.yaml"))
-		if globErr != nil || len(candidates) == 0 {
-			return fmt.Errorf("member %q: no *.mushmellow.yaml found", step.Member)
-		}
-		memberRootPath = candidates[0]
+		return fmt.Errorf("member %q: %w", step.Member, err)
 	}
 
 	memberRoot, err := workspace.ParseFile(memberRootPath)
