@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -31,7 +34,13 @@ stdout instead of the human table, and nothing else - no tail line,
 no incidental prints - so it's safe to pipe into another tool. Exit
 code still reflects the invoked puff's outcome either way (0 for
 success/recovered, 1 otherwise), so --json doesn't change what a
-script checking $? sees.`,
+script checking $? sees.
+
+Interrupting the run (Ctrl-C, SIGTERM, or closing the terminal) stops
+every running command, marks unfinished puffs cancelled, and still
+saves and prints the result. Nothing new starts after that, cleanup
+puffs and on_failure handlers included. Commands run without a
+terminal, so they can't prompt for input such as a password.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		puffName := args[0]
@@ -81,7 +90,9 @@ script checking $? sees.`,
 			// object and nothing else.
 			d.Output = os.Stdout
 		}
-		result, runErr := d.Run(target)
+		ctx, stop := cancelOnSignal()
+		defer stop()
+		result, runErr := d.RunContext(ctx, target)
 		if result == nil {
 			return runErr
 		}
@@ -105,6 +116,22 @@ script checking $? sees.`,
 		}
 		return nil
 	},
+}
+
+// cancelOnSignal returns a context that ends when the process is asked
+// to stop. Signals the parent set to be ignored (nohup, a shell's
+// background job) stay ignored.
+func cancelOnSignal() (context.Context, context.CancelFunc) {
+	var sigs []os.Signal
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			sigs = append(sigs, sig)
+		}
+	}
+	if len(sigs) == 0 { // NotifyContext would take that as "all signals"
+		return context.WithCancel(context.Background())
+	}
+	return signal.NotifyContext(context.Background(), sigs...)
 }
 
 func printReport(r *state.Run) {

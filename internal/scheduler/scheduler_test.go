@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -504,13 +505,13 @@ func TestExecute_Halted_CancelsIndependentPuff(t *testing.T) {
 	}
 
 	d := New(root, g)
-	d.closure = closure
 	d.State = &state.Run{
 		RunID: "test",
 		Puffs: map[string]*state.PuffState{"c": {Status: state.Pending}},
 	}
 	d.pools = map[string]chan struct{}{"mushmellow": make(chan struct{}, 1)}
-	d.halted = true // simulate halt already in effect before c ever dispatched
+	d.setContext(context.Background())
+	d.halt(errHalt) // simulate halt already in effect before c ever dispatched
 
 	d.execute("c", closure["c"])
 

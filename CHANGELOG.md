@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Cancellation. Ctrl-C, SIGTERM or closing the terminal stops every
+  running command, marks unfinished puffs `cancelled`, and saves and
+  prints the result (exit code 1). It used to kill mushmellow on the
+  spot, leaving `state.json` at `running` forever. Nothing new starts
+  after a cancel, cleanup puffs and handlers included; `halt` still
+  lets those run. `Dispatcher.RunContext` is the same thing in Go.
 - `--json` on `run` and `validate`: stdout carries exactly one JSON
   object and nothing else — the full Runtime State for `run`, the
   expanded node set for `validate`. Exit codes are the same in either
@@ -84,6 +90,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it's never actually executed.
 
 ### Changed
+- Commands run in their own session, without a terminal. That is what
+  lets everything they start be stopped together, but it means they
+  can no longer prompt on the terminal (`sudo`, an SSH passphrase).
 - Errors are one line on stderr (`mushmellow: ...`), without cobra's
   usage block or a second copy of the message.
 - Runtime State is now persisted after every scheduling step, not
@@ -102,6 +111,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--verbose`/`-v`: it was declared but nothing read it.
 
 ### Fixed
+- `on_failure: halt` signalled only the shell, so the commands it had
+  started kept running and held the run open. It now stops the whole
+  process group, and reaches into member calls and retry backoff.
 - A puff now stays `running` until its self-handler and artifact check
   finish. It used to turn `failed` first, so if another puff finished
   meanwhile, dependents were blocked despite `recover: true` and the
@@ -132,10 +144,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   hold the dispatcher's mutex while doing so, so it doesn't stall other
   puffs' status updates — just adds latency to when they're noticed as
   ready.
-- Halt's SIGTERM-then-SIGKILL only covers `StepShell` processes
-  currently running via `exec.Cmd`. A halt triggered while a
-  `StepMember` call is mid-flight does not yet propagate the kill
-  signal into the nested Dispatcher.
+- On Windows, halt and cancel stop only the shell, not what it
+  started.
+- A process that moves itself into a new session (`setsid`, a daemon)
+  is not stopped by halt or cancel. It no longer holds the run open.
 - Two independent branch sources converging on the same downstream
   puff (true diamond convergence across two branch sources) is
   undefined behavior. Mixed branched + unbranched dependencies on one
